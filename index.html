@@ -1,0 +1,636 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>分數大冒險 (Food Fraction Adventure)</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none;
+        }
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #FFF5E1;
+            overflow: hidden;
+            font-family: 'Nunito', 'Comic Sans MS', 'Microsoft JhengHei', sans-serif;
+        }
+        #game-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+        /* 隱藏的原生輸入框，用於觸發 iPad 原生鍵盤 */
+        #hidden-input {
+            position: absolute;
+            top: -1000px;
+            left: -1000px;
+            width: 10px;
+            height: 10px;
+            opacity: 0.01;
+            font-size: 16px; /* 防止 iOS 自動放大 */
+            border: none;
+            background: transparent;
+            color: transparent;
+            z-index: 10;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <canvas id="gameCanvas"></canvas>
+    <input type="number" id="hidden-input" inputmode="numeric" pattern="[0-9]*">
+</div>
+
+<script>
+/**
+ * 遊戲常數與設定
+ */
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const hiddenInput = document.getElementById('hidden-input');
+
+let CANVAS_W = window.innerWidth;
+let CANVAS_H = window.innerHeight;
+let scale = 1;
+let VW = CANVAS_W; // 虛擬寬度
+let VH = CANVAS_H; // 虛擬高度
+
+// 遊戲狀態: 'START', 'PLAY', 'FEEDBACK', 'GAME_OVER'
+let gameState = 'START';
+
+// 玩家數據
+let score = 0;
+let stars = 0;
+let consecutiveMistakes = 0;
+let timer = 45;
+const MAX_MISTAKES = 5;
+
+// 當前題目與輸入控制
+let currentQuestion = null;
+let boxes = [];
+let activeBox = null;
+let buttons = [];
+let particles =[];
+let warningMsg = "";
+let warningTimer = 0;
+
+// 動畫與時間
+let lastTime = 0;
+let feedbackType = ''; 
+let feedbackTimer = 0;
+
+// 音效系統
+let audioCtx = null;
+
+function initAudio() {
+    if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+}
+
+function playSound(type) {
+    if (!audioCtx) return;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    
+    const now = audioCtx.currentTime;
+    if (type === 'correct') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(523.25, now);
+        osc.frequency.exponentialRampToValueAtTime(1046.50, now + 0.15);
+        gain.gain.setValueAtTime(0.2, now);
+        gain.gain.linearRampToValueAtTime(0, now + 0.3);
+        osc.start(now); osc.stop(now + 0.3);
+    } else if (type === 'wrong') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(300, now);
+        osc.frequency.exponentialRampToValueAtTime(150, now + 0.3);
+        gain.gain.setValueAtTime(0.2, now);
+        gain.gain.linearRampToValueAtTime(0, now + 0.3);
+        osc.start(now); osc.stop(now + 0.3);
+    } else if (type === 'click') {
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(400, now);
+        gain.gain.setValueAtTime(0.1, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + 0.05);
+        osc.start(now); osc.stop(now + 0.05);
+    }
+}
+
+/**
+ * 視窗適應與響應式系統 (iPad 豎屏與橫屏優化)
+ */
+function resize() {
+    CANVAS_W = window.innerWidth;
+    CANVAS_H = window.innerHeight;
+    canvas.width = CANVAS_W;
+    canvas.height = CANVAS_H;
+    
+    // 如果螢幕過窄 (例如直立)，縮小全域比例以確保內容完整顯示
+    scale = Math.min(1, CANVAS_W / 800);
+    VW = CANVAS_W / scale;
+    VH = CANVAS_H / scale;
+}
+window.addEventListener('resize', resize);
+resize(); // 初始化尺寸
+
+/**
+ * 原生隱形鍵盤輸入處理
+ */
+hiddenInput.addEventListener('input', (e) => {
+    if (activeBox) {
+        let val = e.target.value.replace(/[^0-9]/g, ''); // 限制只能輸入數字
+        if (val.length > 2) val = val.slice(0, 2); // 最多兩位數
+        e.target.value = val;
+        activeBox.val = val;
+    }
+});
+
+function focusBox(box, rawX, rawY) {
+    activeBox = box;
+    playSound('click');
+    // 將隱藏輸入框移到點擊處，以觸發 iPad 原生鍵盤彈出
+    hiddenInput.style.left = rawX + 'px';
+    hiddenInput.style.top = rawY + 'px';
+    hiddenInput.value = box.val;
+    hiddenInput.focus();
+}
+
+/**
+ * 遊戲邏輯與題目生成
+ */
+function startGame() {
+    initAudio();
+    score = 0;
+    stars = 0;
+    consecutiveMistakes = 0;
+    gameState = 'PLAY';
+    hiddenInput.blur();
+    nextQuestion();
+}
+
+function nextQuestion() {
+    timer = 45;
+    boxes =[];
+    activeBox = null;
+    buttons =[];
+    warningMsg = "";
+    hiddenInput.blur(); // 切換題目時收起鍵盤
+    
+    const type = Math.floor(Math.random() * 3) + 1;
+    if (type === 1) generateType1();
+    else if (type === 2) generateType2();
+    else if (type === 3) generateType3();
+}
+
+// 題型 1：判斷真/假/帶分數
+function generateType1() {
+    const subType = Math.floor(Math.random() * 3);
+    let w = "", n = 0, d = 0, correctAns = "";
+    
+    if (subType === 0) {
+        d = Math.floor(Math.random() * 8) + 3;
+        n = Math.floor(Math.random() * (d - 1)) + 1;
+        correctAns = "真分數";
+    } else if (subType === 1) {
+        d = Math.floor(Math.random() * 8) + 2;
+        n = d + Math.floor(Math.random() * 10);
+        correctAns = "假分數";
+    } else {
+        w = Math.floor(Math.random() * 5) + 1;
+        d = Math.floor(Math.random() * 8) + 2;
+        n = Math.floor(Math.random() * (d - 1)) + 1;
+        correctAns = "帶分數";
+    }
+    
+    currentQuestion = { type: 1, w, n, d, correctAns };
+    
+    // 動態佈局按鈕 (如果畫面太窄則垂直排列，否則水平)
+    const options = ["真分數", "假分數", "帶分數"];
+    options.forEach((opt, idx) => {
+        if (VW < 600) {
+            buttons.push({ offsetX: 0, offsetY: 70 + idx * 80, w: 200, h: 60, text: opt, action: () => checkType1Answer(opt) });
+        } else {
+            buttons.push({ offsetX: -240 + idx * 240, offsetY: 150, w: 180, h: 60, text: opt, action: () => checkType1Answer(opt) });
+        }
+    });
+}
+
+// 題型 2：帶分數化成假分數
+function generateType2() {
+    const w = Math.floor(Math.random() * 5) + 1;
+    const d = Math.floor(Math.random() * 8) + 2;
+    const n = Math.floor(Math.random() * (d - 1)) + 1;
+    const ansN = w * d + n;
+    
+    currentQuestion = { type: 2, w, n, d, ansN, ansD: d };
+    
+    // 空格設定 (offsetX, offsetY 相對於畫面中心點)
+    addBox('w', -110, -45, 60, w);
+    addBox('d1', -10, -45, 60, d);
+    addBox('n1', 90, -45, 60, n);
+    addBox('d2', -10, 45, 60, d);
+    addBox('ansN', 250, -45, 60, ansN);
+    addBox('ansD', 250, 45, 60, d);
+    
+    buttons.push({ offsetX: 0, offsetY: 160, w: 220, h: 65, text: "確定送出", action: checkType23Answer });
+}
+
+// 題型 3：假分數化成帶分數
+function generateType3() {
+    const d = Math.floor(Math.random() * 8) + 2;
+    const w = Math.floor(Math.random() * 5) + 1;
+    const r = Math.floor(Math.random() * (d - 1)) + 1;
+    const n = w * d + r;
+    
+    currentQuestion = { type: 3, n, d, w, r };
+    
+    addBox('n1', -60, 0, 60, n);
+    addBox('d1', 60, 0, 60, d);
+    addBox('w', 190, 0, 60, w);
+    addBox('r', 275, -45, 60, r);
+    addBox('d2', 275, 45, 60, d);
+    
+    buttons.push({ offsetX: 0, offsetY: 160, w: 220, h: 65, text: "確定送出", action: checkType23Answer });
+}
+
+function addBox(id, ox, oy, size, correctVal) {
+    boxes.push({ id, offsetX: ox, offsetY: oy, w: size, h: size, val: "", correctVal: correctVal.toString() });
+}
+
+/**
+ * 驗證邏輯
+ */
+function checkType1Answer(selected) {
+    if (selected === currentQuestion.correctAns) handleCorrect();
+    else handleWrong();
+}
+
+function checkType23Answer() {
+    hiddenInput.blur(); // 收起鍵盤
+    activeBox = null;
+
+    const allFilled = boxes.every(b => b.val !== "");
+    if (!allFilled) {
+        warningMsg = "請填寫所有空格！";
+        warningTimer = 2;
+        return;
+    }
+    const allCorrect = boxes.every(b => b.val === b.correctVal);
+    if (allCorrect) handleCorrect();
+    else handleWrong();
+}
+
+function handleCorrect() {
+    playSound('correct');
+    score += 10;
+    stars += 1;
+    consecutiveMistakes = 0;
+    feedbackType = 'correct';
+    gameState = 'FEEDBACK';
+    feedbackTimer = 1.5;
+    createParticles(VW/2, VH/2, '#A5D6A7');
+}
+
+function handleWrong() {
+    playSound('wrong');
+    score = Math.max(0, score - 5);
+    consecutiveMistakes += 1;
+    feedbackType = 'wrong';
+    gameState = 'FEEDBACK';
+    feedbackTimer = 1.5;
+    
+    if (consecutiveMistakes >= MAX_MISTAKES) {
+        setTimeout(() => { gameState = 'GAME_OVER'; hiddenInput.blur(); }, 1500);
+    }
+}
+
+/**
+ * 繪圖系統
+ */
+function drawRoundedRect(x, y, w, h, radius, fill, stroke, strokeWidth=2) {
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+    ctx.lineTo(x + radius, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); }
+    if (stroke) { ctx.lineWidth = strokeWidth; ctx.strokeStyle = stroke; ctx.stroke(); }
+}
+
+function drawText(txt, x, y, size, color, align='center', baseline='middle') {
+    ctx.font = `bold ${size}px 'Nunito', 'Comic Sans MS', sans-serif`;
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.textBaseline = baseline;
+    ctx.fillText(txt, x, y);
+}
+
+function drawFraction(w, n, d, x, y, size) {
+    ctx.font = `bold ${size}px 'Nunito', 'Comic Sans MS', sans-serif`;
+    ctx.fillStyle = '#5D4037';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    
+    let offsetX = x;
+    if (w !== null && w !== "" && w !== 0) {
+        ctx.fillText(w, offsetX, y);
+        offsetX += size * 0.7;
+    }
+    ctx.fillText(n, offsetX, y - size*0.55);
+    ctx.fillText(d, offsetX, y + size*0.55);
+    
+    ctx.beginPath();
+    let width = Math.max(ctx.measureText(n).width, ctx.measureText(d).width) + 14;
+    ctx.moveTo(offsetX - width/2, y);
+    ctx.lineTo(offsetX + width/2, y);
+    ctx.lineWidth = Math.max(4, size/12);
+    ctx.strokeStyle = '#5D4037';
+    ctx.stroke();
+}
+
+function drawUI() {
+    // 頂部背景條 (隨著螢幕寬度動態調整)
+    drawRoundedRect(20, 20, VW - 40, 60, 20, '#FFB347', '#E65100', 4);
+    
+    let timeColor = timer <= 10 ? '#D32F2F' : '#FFF';
+    if (timer <= 10 && Math.floor(timer * 4) % 2 === 0) timeColor = '#FFCDD2';
+    drawText(`⏳ ${Math.ceil(timer)}s`, 60, 50, 26, timeColor, 'left');
+    
+    // 中間錯誤紅燈
+    let centerText = VW > 650 ? "連續錯誤:" : "錯誤:";
+    drawText(centerText, VW/2 - 70, 50, 22, '#FFF', 'center');
+    for (let i=0; i<MAX_MISTAKES; i++) {
+        ctx.beginPath();
+        ctx.arc(VW/2 + (VW > 650 ? 0 : -20) + i*22, 50, 8, 0, Math.PI*2);
+        ctx.fillStyle = i < consecutiveMistakes ? '#D32F2F' : '#FFF';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#B71C1C';
+        ctx.stroke();
+    }
+    
+    drawText(`⭐ ${stars}   分數: ${score}`, VW - 60, 50, 24, '#FFF', 'right');
+}
+
+function drawQuestionArea() {
+    if (!currentQuestion) return;
+    
+    const cx = VW / 2;
+    const cy = VH / 2 - 40; // 稍微往上偏，避開底部彈出的鍵盤
+    
+    if (currentQuestion.type === 1) {
+        drawFraction(currentQuestion.w, currentQuestion.n, currentQuestion.d, cx, cy - 80, 100);
+        
+    } else if (currentQuestion.type === 2) {
+        drawText("將帶分數化為假分數:", cx, cy - 140, 28, '#5D4037');
+        drawFraction(currentQuestion.w, currentQuestion.n, currentQuestion.d, cx - 250, cy, 60);
+        drawText("=", cx - 180, cy, 40, '#5D4037');
+        
+        // 算式結構
+        drawText("(", cx - 145, cy - 45, 45, '#5D4037');
+        drawText("×", cx - 60, cy - 45, 35, '#5D4037');
+        drawText("+", cx + 40, cy - 45, 35, '#5D4037');
+        drawText(")", cx + 130, cy - 45, 45, '#5D4037');
+        
+        ctx.beginPath(); ctx.moveTo(cx - 160, cy); ctx.lineTo(cx + 140, cy);
+        ctx.lineWidth = 5; ctx.strokeStyle = '#5D4037'; ctx.stroke();
+        
+        drawText("=", cx + 190, cy, 40, '#5D4037');
+        
+        ctx.beginPath(); ctx.moveTo(cx + 210, cy); ctx.lineTo(cx + 290, cy); ctx.stroke();
+        
+    } else if (currentQuestion.type === 3) {
+        drawText("將假分數化為帶分數:", cx, cy - 140, 28, '#5D4037');
+        drawFraction("", currentQuestion.n, currentQuestion.d, cx - 190, cy, 60);
+        
+        drawText("=", cx - 120, cy, 40, '#5D4037');
+        drawText("÷", cx, cy, 40, '#5D4037');
+        drawText("=", cx + 120, cy, 40, '#5D4037');
+        
+        ctx.beginPath(); ctx.moveTo(cx + 240, cy); ctx.lineTo(cx + 310, cy);
+        ctx.lineWidth = 5; ctx.strokeStyle = '#5D4037'; ctx.stroke();
+    }
+
+    // 繪製空格 (輸入框)
+    boxes.forEach(box => {
+        let actualX = cx + box.offsetX;
+        let actualY = cy + box.offsetY;
+        let isAct = (box === activeBox);
+        let pulse = isAct ? Math.sin(Date.now() / 150) * 3 : 0;
+        
+        drawRoundedRect(
+            actualX - box.w/2 - pulse, actualY - box.h/2 - pulse, 
+            box.w + pulse*2, box.h + pulse*2, 
+            12, '#FFF', isAct ? '#FF5722' : '#FFCC80', isAct ? 5 : 3
+        );
+        if (box.val !== "") drawText(box.val, actualX, actualY, 32, '#5D4037');
+    });
+
+    // 繪製所有按鈕
+    buttons.forEach(btn => {
+        let actualX = cx + btn.offsetX;
+        let actualY = cy + btn.offsetY;
+        let isSubmit = btn.text === "確定送出";
+        let bg = isSubmit ? '#81C784' : '#FFE0B2';
+        let border = isSubmit ? '#388E3C' : '#FF9800';
+        let textColor = isSubmit ? '#FFF' : '#E65100';
+        
+        // 給按鈕一點呼吸效果
+        let pulse = isSubmit ? Math.sin(Date.now() / 200) * 2 : 0;
+        drawRoundedRect(actualX - btn.w/2 - pulse, actualY - btn.h/2 - pulse, btn.w + pulse*2, btn.h + pulse*2, 25, bg, border, 4);
+        drawText(btn.text, actualX, actualY, 28, textColor);
+    });
+    
+    if (warningTimer > 0) drawText(warningMsg, cx, cy + 100, 22, '#D32F2F');
+}
+
+function drawFeedback() {
+    ctx.fillStyle = 'rgba(255, 245, 225, 0.85)';
+    ctx.fillRect(0, 0, VW, VH);
+    
+    if (feedbackType === 'correct') {
+        drawText("✔️ 答對了！", VW/2, VH/2 - 20, 80, '#4CAF50');
+        drawText("+10 分", VW/2, VH/2 + 60, 40, '#388E3C');
+    } else {
+        let shakeX = Math.random() * 20 - 10;
+        drawText("❌ 答錯了！", VW/2 + shakeX, VH/2 - 20, 80, '#F44336');
+        drawText("-5 分", VW/2 + shakeX, VH/2 + 60, 40, '#D32F2F');
+    }
+}
+
+// 粒子特效 (煙火)
+function createParticles(x, y, color) {
+    for (let i = 0; i < 40; i++) {
+        particles.push({
+            x: x, y: y,
+            vx: (Math.random() - 0.5) * 15,
+            vy: (Math.random() - 0.5) * 15,
+            life: 1.0, color: color
+        });
+    }
+}
+function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+        let p = particles[i];
+        p.x += p.vx; p.y += p.vy; p.life -= dt * 1.5;
+        if (p.life <= 0) particles.splice(i, 1);
+    }
+}
+function drawParticles() {
+    particles.forEach(p => {
+        ctx.globalAlpha = Math.max(0, p.life);
+        ctx.fillStyle = p.color;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 6, 0, Math.PI*2); ctx.fill();
+    });
+    ctx.globalAlpha = 1.0;
+}
+
+/**
+ * 主循環與畫面渲染
+ */
+function gameLoop(timestamp) {
+    let dt = (timestamp - lastTime) / 1000;
+    if (dt > 0.1) dt = 0.1; 
+    lastTime = timestamp;
+    
+    if (gameState === 'PLAY') {
+        timer -= dt;
+        if (warningTimer > 0) warningTimer -= dt;
+        if (timer <= 0) handleWrong();
+    } else if (gameState === 'FEEDBACK') {
+        feedbackTimer -= dt;
+        updateParticles(dt);
+        if (feedbackTimer <= 0) {
+            if (consecutiveMistakes >= MAX_MISTAKES) gameState = 'GAME_OVER';
+            else { gameState = 'PLAY'; nextQuestion(); }
+        }
+    }
+    
+    // 清除畫布並應用縮放
+    ctx.clearRect(0, 0, CANVAS_W, CANVAS_H);
+    ctx.save();
+    ctx.scale(scale, scale);
+    
+    // 畫背景 (使用虛擬寬高)
+    ctx.fillStyle = '#FFF5E1'; ctx.fillRect(0, 0, VW, VH);
+    ctx.globalAlpha = 0.3; ctx.fillStyle = '#FFCC80';
+    ctx.beginPath(); ctx.arc(100, 100, 50, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(VW-100, VH-100, 70, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#FFAB91';
+    ctx.beginPath(); ctx.arc(VW-80, 150, 40, 0, Math.PI*2); ctx.fill();
+    ctx.beginPath(); ctx.arc(150, VH-120, 60, 0, Math.PI*2); ctx.fill();
+    ctx.globalAlpha = 1.0;
+    
+    // 根據狀態渲染
+    if (gameState === 'START') {
+        drawText("分數大冒險", VW/2, VH/2 - 120, 72, '#E65100');
+        drawText("Food Fraction Adventure", VW/2, VH/2 - 50, 32, '#D84315');
+        drawText("🌟 點擊空格自動呼叫鍵盤輸入 🌟", VW/2, VH/2 + 20, 24, '#5D4037');
+        
+        buttons =[{ offsetX: 0, offsetY: 120, w: 240, h: 70, text: "開始遊戲", action: startGame }];
+        buttons.forEach(btn => {
+            let pulse = Math.sin(Date.now() / 150) * 5;
+            drawRoundedRect(VW/2 + btn.offsetX - btn.w/2 - pulse/2, VH/2 + btn.offsetY - btn.h/2 - pulse/2, btn.w + pulse, btn.h + pulse, 35, '#81C784', '#388E3C', 5);
+            drawText(btn.text, VW/2 + btn.offsetX, VH/2 + btn.offsetY, 32, '#FFF');
+        });
+    } else if (gameState === 'PLAY' || gameState === 'FEEDBACK') {
+        drawUI();
+        drawQuestionArea();
+        if (gameState === 'FEEDBACK') { drawFeedback(); drawParticles(); }
+    } else if (gameState === 'GAME_OVER') {
+        drawText("遊戲結束!", VW/2, VH/2 - 100, 72, '#D32F2F');
+        drawText(`最終分數: ${score}`, VW/2, VH/2 - 20, 40, '#5D4037');
+        drawText(`獲得星星: ⭐ x ${stars}`, VW/2, VH/2 + 40, 32, '#5D4037');
+        
+        buttons =[{ offsetX: 0, offsetY: 140, w: 240, h: 70, text: "重新開始", action: startGame }];
+        buttons.forEach(btn => {
+            drawRoundedRect(VW/2 + btn.offsetX - btn.w/2, VH/2 + btn.offsetY - btn.h/2, btn.w, btn.h, 35, '#4FC3F7', '#0288D1', 5);
+            drawText(btn.text, VW/2 + btn.offsetX, VH/2 + btn.offsetY, 32, '#FFF');
+        });
+    }
+    ctx.restore();
+    requestAnimationFrame(gameLoop);
+}
+
+/**
+ * 觸控與點擊事件處理
+ */
+canvas.addEventListener('pointerup', function(e) {
+    if (gameState === 'FEEDBACK') return;
+    
+    // 將實際點擊座標轉換為虛擬縮放座標
+    const rect = canvas.getBoundingClientRect();
+    let rawX = e.clientX - rect.left;
+    let rawY = e.clientY - rect.top;
+    let vx = rawX / scale;
+    let vy = rawY / scale;
+    
+    let cx = VW / 2;
+    let cy = (gameState === 'PLAY' && currentQuestion) ? VH / 2 - 40 : VH / 2;
+    
+    let clickedBox = false;
+
+    // 檢查是否點擊按鈕
+    for (let btn of buttons) {
+        let bx = cx + btn.offsetX;
+        let by = cy + btn.offsetY;
+        // 開始與結束畫面的中心基準不同
+        if (gameState === 'START' || gameState === 'GAME_OVER') { bx = cx + btn.offsetX; by = VH/2 + btn.offsetY; }
+        
+        if (vx >= bx - btn.w/2 && vx <= bx + btn.w/2 && vy >= by - btn.h/2 && vy <= by + btn.h/2) {
+            playSound('click');
+            btn.action();
+            return;
+        }
+    }
+
+    // 檢查是否點擊輸入空格
+    for (let box of boxes) {
+        let bx = cx + box.offsetX;
+        let by = cy + box.offsetY;
+        if (vx >= bx - box.w/2 && vx <= bx + box.w/2 && vy >= by - box.h/2 && vy <= by + box.h/2) {
+            focusBox(box, rawX, rawY);
+            clickedBox = true;
+            break;
+        }
+    }
+
+    // 如果點到了畫面空白處，收起鍵盤
+    if (!clickedBox) {
+        activeBox = null;
+        hiddenInput.blur();
+    }
+});
+
+// 啟動遊戲
+requestAnimationFrame(gameLoop);
+
+</script>
+</body>
+</html>
